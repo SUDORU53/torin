@@ -1,0 +1,65 @@
+name: torin
+
+services:
+  torin:
+    build:
+      context: .
+      args:
+        VERSION: 0.0.0-phase1
+    image: torin:latest
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      TORIN_ENV: production
+      TORIN_HEALTH_ADDR: ":8080"
+      # Secrets are injected via .env (gitignored), never committed.
+      DISCORD_TOKEN: ${DISCORD_TOKEN:?set DISCORD_TOKEN in .env}
+      POSTGRES_DSN: postgres://torin:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/torin?sslmode=disable
+      VALKEY_ADDR: valkey:6379
+    depends_on:
+      postgres:
+        condition: service_healthy
+      valkey:
+        condition: service_healthy
+    networks: [torin-internal]
+    # No published ports: health endpoint stays internal. Inspect with:
+    #   docker compose exec torin /torin -version
+    # or attach a one-off curl container to torin-internal when needed.
+
+  valkey:
+    image: valkey/valkey:8-alpine
+    restart: unless-stopped
+    command: ["valkey-server", "/usr/local/etc/valkey/valkey.conf"]
+    volumes:
+      - ./deploy/valkey/valkey.conf:/usr/local/etc/valkey/valkey.conf:ro
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks: [torin-internal]
+
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: torin
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: torin
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U torin -d torin"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+    networks: [torin-internal]
+
+networks:
+  torin-internal:
+    driver: bridge
+
+volumes:
+  postgres-data:
