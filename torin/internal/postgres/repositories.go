@@ -164,10 +164,22 @@ func (r *SettingsRepo) Get(ctx context.Context, guildID int64) (*storage.GuildSe
 }
 
 // UpdateModLogChannel persists the channel TORIN posts moderation audit to.
-// The row is created on first touch by EnsureDefaults, so this only updates.
+// Implemented as UPSERT so it works whether or not EnsureDefaults has run
+// yet (e.g. the /setup command creates the channel before any event has
+// materialized the settings row — ADR-017).
 func (r *SettingsRepo) UpdateModLogChannel(ctx context.Context, guildID, channelID int64) error {
 	_, err := r.pool.Exec(ctx, `
-UPDATE guild_settings SET mod_log_channel_id = $2, updated_at = now()
-WHERE guild_id = $1`, guildID, channelID)
+INSERT INTO guild_settings (guild_id, mod_log_channel_id, escalation)
+VALUES ($1, $2, $3::jsonb)
+ON CONFLICT (guild_id) DO UPDATE
+SET mod_log_channel_id = EXCLUDED.mod_log_channel_id, updated_at = now()
+`, guildID, channelID, defaultEscalationJSON())
 	return err
+}
+
+// defaultEscalationJSON returns the baseline ladder JSON used when a
+// settings row is created implicitly by UpdateModLogChannel.
+func defaultEscalationJSON() string {
+	b, _ := json.Marshal(storage.DefaultEscalation)
+	return string(b)
 }

@@ -171,6 +171,43 @@ func TestGuildSettingsDefaults(t *testing.T) {
 	}
 }
 
+func TestUpdateModLogChannelUpserts(t *testing.T) {
+	pool := testPool(t)
+	repos := NewRepositories(pool)
+	ctx := context.Background()
+
+	const guildID = 2009
+	// No EnsureDefaults yet: UpdateModLogChannel must create the row (UPSERT).
+	if err := repos.Settings.UpdateModLogChannel(ctx, guildID, 777); err != nil {
+		t.Fatalf("UpdateModLogChannel() error = %v", err)
+	}
+	got, err := repos.Settings.Get(ctx, guildID)
+	if err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+	if got.ModLogChannelID == nil || *got.ModLogChannelID != 777 {
+		t.Fatalf("ModLogChannelID = %v, want 777", got.ModLogChannelID)
+	}
+	if len(got.Escalation) != 3 {
+		t.Fatalf("Escalation = %+v, want 3 default steps", got.Escalation)
+	}
+
+	// Subsequent update overwrites and keeps escalation intact.
+	if err := repos.Settings.UpdateModLogChannel(ctx, guildID, 888); err != nil {
+		t.Fatalf("UpdateModLogChannel() error = %v", err)
+	}
+	got2, err := repos.Settings.Get(ctx, guildID)
+	if err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+	if *got2.ModLogChannelID != 888 {
+		t.Fatalf("ModLogChannelID = %d, want 888", *got2.ModLogChannelID)
+	}
+	if len(got2.Escalation) != 3 {
+		t.Fatalf("Escalation changed unexpectedly: %+v", got2.Escalation)
+	}
+}
+
 func TestGuildSettingsNotFoundBeforeOnboarding(t *testing.T) {
 	pool := testPool(t)
 	repos := NewRepositories(pool)
