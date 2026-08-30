@@ -24,6 +24,13 @@ func (r *ModerationRepo) CreateCaseWithStrike(ctx context.Context, c storage.Cas
 	}
 	defer func() { _ = tx.Rollback(ctx) }() // no-op after Commit
 
+	if err := ensureGuild(ctx, tx, c.GuildID, ""); err != nil {
+		return false, err
+	}
+	if err := ensureUser(ctx, tx, c.UserID, "user"); err != nil {
+		return false, err
+	}
+
 	var caseID int64
 	err = tx.QueryRow(ctx, `
 INSERT INTO moderation_cases (case_ref, guild_id, user_id, moderator_id, action, reason, severity, source, expires_at)
