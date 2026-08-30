@@ -73,7 +73,12 @@ func (g *GuildActions) EveryoneRoleID(guildID int64) (int64, error) {
 }
 
 // HasManageGuild reports whether userID may administrate guildID: guild
-// owner, or a member whose resolved permissions include Manage Guild.
+// owner, or a member who holds a role carrying Manage Guild or
+// Administrator. Permissions are resolved from the cached guild role table
+// (member roles -> role permission bits), NOT from mem.Permissions: a REST
+// GuildMember() fetch leaves Permissions unset (0), which would false-reject
+// every admin. This resolves the actual role bits, so a member whose role
+// grants Administrator needs no extra access.
 func (g *GuildActions) HasManageGuild(guildID, userID int64) (bool, error) {
 	guild, err := g.s.dg.State.Guild(i64(guildID))
 	if err != nil {
@@ -82,11 +87,30 @@ func (g *GuildActions) HasManageGuild(guildID, userID int64) (bool, error) {
 	if mustSnowflake(guild.OwnerID) == userID {
 		return true, nil
 	}
-	mem, err := g.s.dg.GuildMember(i64(guildID), i64(userID))
-	if err != nil {
-		return false, err
+	const manage = discordgo.PermissionManageGuild | discordgo.PermissionAdministrator
+
+	var roles []string
+	if mem, err := g.s.dg.State.Member(i64(guildID), i64(userID)); err == nil {
+		roles = mem.Roles
+	} else {
+		// State cache miss (member not yet cached): fetch REST for the
+		// roles, but never trust REST mem.Permissions (it is always 0).
+		if mem, err := g.s.dg.GuildMember(i64(guildID), i64(userID)); err == nil {
+			roles = mem.Roles
+		} else {
+			return false, err
+		}
 	}
-	return mem.Permissions&discordgo.PermissionManageGuild != 0, nil
+	for _, roleID := range roles {
+		role, err := g.s.dg.State.Role(i64(guildID), roleID)
+		if err != nil {
+			continue
+		}
+		if role.Permissions&manage != 0 {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // CreateCommand registers a slash-command schema with Discord. Re-issuing
