@@ -2,3 +2,8 @@
 *.exe
 *.test
 *.out
+
+# Secrets — never commit
+.env
+.env.*
+!.env.example

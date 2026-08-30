@@ -24,9 +24,9 @@ services:
       valkey:
         condition: service_healthy
     networks: [torin-internal]
-    # No published ports: health endpoint stays internal. Inspect with:
-    #   docker compose exec torin /torin -version
-    # or attach a one-off curl container to torin-internal when needed.
+    ports:
+      - "8080:8080"
+    # Health endpoint is published for local testing.
 
   valkey:
     image: valkey/valkey:8-alpine
