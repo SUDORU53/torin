@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/torin/torin/internal/core"
 	"github.com/torin/torin/internal/storage"
@@ -42,6 +43,35 @@ func mapErr(err error) error {
 	if errors.Is(err, pgx.ErrNoRows) {
 		return fmt.Errorf("%w: row not found", core.ErrNotFound)
 	}
+	return err
+}
+
+// execer is satisfied by *Pool (via the embedded pgxpool.Pool) and pgx.Tx,
+// so ensure helpers can run on either the connection pool or inside a
+// transaction.
+type execer interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+}
+
+// ensureGuild registers a guild row if absent. Every dependent table
+// (guild_settings, voice_configuration, temp_voice_channels, moderation
+// cases/strikes) has `guild_id REFERENCES guilds(id)`, so a write must
+// never precede the parent row — otherwise the INSERT fails the foreign
+// key check. Idempotent via ON CONFLICT DO NOTHING.
+func ensureGuild(ctx context.Context, e execer, id int64, name string) error {
+	_, err := e.Exec(ctx,
+		`INSERT INTO guilds (id, name) VALUES ($1, $2)
+		 ON CONFLICT (id) DO NOTHING`, id, name)
+	return err
+}
+
+// ensureUser registers a user row if absent. temp_voice_channels.owner_id,
+// moderation_cases.user_id and strikes.user_id all reference users(id), so
+// owners/subjects must exist before those rows are written. Idempotent.
+func ensureUser(ctx context.Context, e execer, id int64, username string) error {
+	_, err := e.Exec(ctx,
+		`INSERT INTO users (id, username) VALUES ($1, $2)
+		 ON CONFLICT (id) DO NOTHING`, id, username)
 	return err
 }
 
@@ -168,6 +198,9 @@ func (r *SettingsRepo) Get(ctx context.Context, guildID int64) (*storage.GuildSe
 // yet (e.g. the /setup command creates the channel before any event has
 // materialized the settings row — ADR-017).
 func (r *SettingsRepo) UpdateModLogChannel(ctx context.Context, guildID, channelID int64) error {
+	if err := ensureGuild(ctx, r.pool, guildID, ""); err != nil {
+		return err
+	}
 	_, err := r.pool.Exec(ctx, `
 INSERT INTO guild_settings (guild_id, mod_log_channel_id, escalation)
 VALUES ($1, $2, $3::jsonb)
