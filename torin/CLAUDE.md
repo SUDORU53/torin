@@ -4,6 +4,9 @@ Enterprise Discord automation/moderation platform. Full spec:
 `D:\.projects\TORIN — Enterprise Production Development Plan for Claude Code.md`.
 Architecture rationale: `docs/decisions.md` (ADR-001..014). Don't re-derive
 decisions already recorded there — append new ones instead.
+Incident log: `docs/errors.md` — check it BEFORE debugging anything
+(postgres startup, Discord 4004, metric panics are documented with fixes);
+append new incidents there, never delete history.
 
 ## Environment (already set up, don't reinstall)
 
