@@ -177,6 +177,7 @@ type VoiceConfiguration struct {
 	GuildID         int64
 	HubCategoryID   *int64
 	CreateChannelID *int64
+	RandomChannelID *int64
 	NamingTemplate  string
 	RandomEnabled   bool
 	GracePeriod     time.Duration
@@ -184,12 +185,13 @@ type VoiceConfiguration struct {
 
 // TempVoiceChannel tracks one TORIN-created voice channel.
 type TempVoiceChannel struct {
-	ChannelID   int64
-	GuildID     int64
-	OwnerID     int64
-	Status      TempVoiceStatus
-	CreatedAt   time.Time
-	LastEmptyAt *time.Time
+	ChannelID     int64
+	GuildID       int64
+	OwnerID       int64
+	Status        TempVoiceStatus
+	CreatedAt     time.Time
+	LastEmptyAt   *time.Time
+	ChatChannelID int64
 }
 
 // VoiceRepository persists temp-voice configuration and channel state.
@@ -206,6 +208,9 @@ type VoiceRepository interface {
 	MarkEmpty(ctx context.Context, channelID int64, at time.Time) error
 	MarkActive(ctx context.Context, channelID int64) error
 	DeleteTempChannel(ctx context.Context, channelID int64) error
+	// UpdateOwner reassigns ownership of a temp channel (voice-panel claim
+	// and transfer actions).
+	UpdateOwner(ctx context.Context, channelID, ownerID int64) error
 }
 
 // GuildRepository persists guild presence.

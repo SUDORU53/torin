@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/torin/torin/internal/core"
+	"github.com/torin/torin/internal/ratelimit"
 	"github.com/torin/torin/internal/storage"
 )
 
@@ -27,6 +28,13 @@ type DiscordVoice interface {
 	DeleteChannel(ctx context.Context, channelID int64) error
 	ChannelMemberCount(ctx context.Context, guildID, channelID int64) (count int, exists bool, err error)
 	ListVoiceChannels(ctx context.Context, guildID int64) ([]core.VoiceChannelInfo, error)
+	// ResolveDisplayName returns the member's human-readable display name
+	// (nickname/global name/username) used to title their temp channel.
+	ResolveDisplayName(ctx context.Context, guildID, userID int64) (string, error)
+	// PostPanel posts (and wires) the management panel into voiceChannelID's native chat.
+	PostPanel(ctx context.Context, guildID, chatID, voiceChannelID int64, ownerName string) error
+	// DeleteChannelAndChat deletes a temp voice channel and its linked chat.
+	DeleteChannelAndChat(ctx context.Context, guildID, channelID, chatID int64) error
 }
 
 // Manager owns temp-voice lifecycle decisions. No Discord call happens
@@ -37,6 +45,10 @@ type Manager struct {
 	discord DiscordVoice
 	log     *slog.Logger
 }
+
+// defaultNamingTemplate is used when a guild has not configured one. The
+// {owner} token is replaced with the member's display name.
+const defaultNamingTemplate = "Комната {owner}"
 
 // New builds a Manager.
 func New(repo storage.VoiceRepository, discord DiscordVoice, log *slog.Logger) *Manager {
@@ -61,8 +73,22 @@ func (m *Manager) HandleVoiceState(ctx context.Context, e core.Event) error {
 	}
 
 	if cfg != nil && cfg.CreateChannelID != nil && p.ChannelID == *cfg.CreateChannelID {
+		if !ratelimit.Check(fmt.Sprintf("voice_create:%d", e.UserID), 5*time.Second) {
+			m.log.Info("voice create ratelimited", slog.Int64("user", e.UserID))
+			return nil
+		}
 		if err := m.createAndMove(ctx, e.GuildID, e.UserID, *cfg); err != nil {
 			return fmt.Errorf("create temp voice: %w", err)
+		}
+	}
+
+	if cfg != nil && cfg.RandomChannelID != nil && p.ChannelID == *cfg.RandomChannelID {
+		if !ratelimit.Check(fmt.Sprintf("voice_random:%d", e.UserID), 5*time.Second) {
+			m.log.Info("voice random ratelimited", slog.Int64("user", e.UserID))
+			return nil
+		}
+		if err := m.RandomVoice(ctx, e.GuildID, e.UserID); err != nil {
+			m.log.Warn("random voice failed", slog.Int64("user", e.UserID), slog.String("err", err.Error()))
 		}
 	}
 
@@ -79,11 +105,23 @@ func (m *Manager) HandleVoiceState(ctx context.Context, e core.Event) error {
 }
 
 func (m *Manager) createAndMove(ctx context.Context, guildID, userID int64, cfg storage.VoiceConfiguration) error {
+	displayName, err := m.discord.ResolveDisplayName(ctx, guildID, userID)
+	if err != nil {
+		// A name is cosmetic; fall back to the member id only if resolution
+		// fails outright so the temp channel is still created.
+		m.log.Warn("resolve display name for temp channel",
+			slog.Int64("user_id", userID), slog.String("error", err.Error()))
+		displayName = fmt.Sprintf("user-%d", userID)
+	}
+	if displayName == "" {
+		displayName = fmt.Sprintf("user-%d", userID)
+	}
+
 	template := cfg.NamingTemplate
 	if template == "" {
-		template = "{owner}'s lounge"
+		template = defaultNamingTemplate
 	}
-	name := strings.ReplaceAll(template, "{owner}", fmt.Sprintf("user-%d", userID))
+	name := strings.ReplaceAll(template, "{owner}", displayName)
 
 	var parent int64
 	if cfg.HubCategoryID != nil {
@@ -94,12 +132,25 @@ func (m *Manager) createAndMove(ctx context.Context, guildID, userID int64, cfg 
 	if err != nil {
 		return err
 	}
+
 	if err := m.discord.MoveMember(ctx, guildID, userID, channelID); err != nil {
 		return err
 	}
-	return m.repo.CreateTempChannel(ctx, storage.TempVoiceChannel{
-		ChannelID: channelID, GuildID: guildID, OwnerID: userID, Status: storage.VoiceActive,
-	})
+
+	if err := m.repo.CreateTempChannel(ctx, storage.TempVoiceChannel{
+		ChannelID: channelID, GuildID: guildID, OwnerID: userID,
+		Status: storage.VoiceActive, ChatChannelID: channelID,
+	}); err != nil {
+		return err
+	}
+
+	// Post panel directly into the voice channel's native chat.
+	ownerPing := fmt.Sprintf("### <@%d>", userID)
+	if err := m.discord.PostPanel(ctx, guildID, channelID, channelID, ownerPing); err != nil {
+		m.log.Warn("post voice panel failed",
+			slog.Int64("channel_id", channelID), slog.String("error", err.Error()))
+	}
+	return nil
 }
 
 func (m *Manager) checkEmpty(ctx context.Context, guildID, channelID int64) error {
@@ -119,17 +170,38 @@ func (m *Manager) checkEmpty(ctx context.Context, guildID, channelID int64) erro
 		return m.repo.DeleteTempChannel(ctx, channelID)
 	}
 	if count == 0 {
-		return m.repo.MarkEmpty(ctx, channelID, time.Now().UTC())
+		// Channel is now empty: delete it (and its linked chat + panel)
+		// right away so a temp voice channel never lingers after its last
+		// member leaves.
+		return m.removeChannel(ctx, *tc)
 	}
 	if tc.Status == storage.VoiceEmpty {
-		return m.repo.MarkActive(ctx, channelID) // someone rejoined during grace
+		return m.repo.MarkActive(ctx, channelID) // someone rejoined
+	}
+	return nil
+}
+
+// removeChannel deletes the temp voice channel (and its linked chat), then
+// drops the tracking row. Called when a channel is abandoned or swept.
+func (m *Manager) removeChannel(ctx context.Context, tc storage.TempVoiceChannel) error {
+	if err := m.discord.DeleteChannelAndChat(ctx, tc.GuildID, tc.ChannelID, tc.ChatChannelID); err != nil {
+		m.log.Warn("remove: delete channel failed",
+			slog.Int64("channel_id", tc.ChannelID), slog.String("error", err.Error()))
+		return err
+	}
+	if err := m.repo.DeleteTempChannel(ctx, tc.ChannelID); err != nil {
+		m.log.Warn("remove: delete tracking failed",
+			slog.Int64("channel_id", tc.ChannelID), slog.String("error", err.Error()))
+		return err
 	}
 	return nil
 }
 
 // SweepEmptyChannels deletes temp channels that have been empty longer
 // than their guild's configured grace period. Returns the count removed.
-// Autonomous cleanup (plan §28): no admin command required.
+// This is a safety net for channels that were not caught by a
+// VOICE_STATE_UPDATE leave event (e.g. a restart gap); empty channels are
+// normally removed immediately by checkEmpty.
 func (m *Manager) SweepEmptyChannels(ctx context.Context) (int, error) {
 	empties, err := m.repo.ListEmpty(ctx)
 	if err != nil {
@@ -147,13 +219,8 @@ func (m *Manager) SweepEmptyChannels(ctx context.Context) (int, error) {
 		if tc.LastEmptyAt == nil || time.Since(*tc.LastEmptyAt) < cfg.GracePeriod {
 			continue
 		}
-		if err := m.discord.DeleteChannel(ctx, tc.ChannelID); err != nil {
-			m.log.Warn("sweep: delete channel failed",
-				slog.Int64("channel_id", tc.ChannelID), slog.String("error", err.Error()))
-			continue
-		}
-		if err := m.repo.DeleteTempChannel(ctx, tc.ChannelID); err != nil {
-			m.log.Warn("sweep: delete tracking failed",
+		if err := m.removeChannel(ctx, tc); err != nil {
+			m.log.Warn("sweep: remove channel failed",
 				slog.Int64("channel_id", tc.ChannelID), slog.String("error", err.Error()))
 			continue
 		}

@@ -103,6 +103,11 @@ func (s *Service) Run(ctx context.Context, guildID, userID int64) (*Result, erro
 		return nil, err
 	}
 
+	randomVoice, err := s.actions.CreateVoiceChannel(guildID, cat, "🔀・Случайная・🔀")
+	if err != nil {
+		return nil, err
+	}
+
 	if err := s.settings.UpdateModLogChannel(ctx, guildID, modLog); err != nil {
 		return nil, err
 	}
@@ -110,9 +115,10 @@ func (s *Service) Run(ctx context.Context, guildID, userID int64) (*Result, erro
 		GuildID:         guildID,
 		HubCategoryID:   &cat,
 		CreateChannelID: &voiceHub,
-		NamingTemplate:  "{user}'s Room",
-		RandomEnabled:   false,
-		GracePeriod:     30 * time.Second,
+		RandomChannelID: &randomVoice,
+		NamingTemplate:  "Комната {owner}",
+		RandomEnabled:   true,
+		GracePeriod:     5 * time.Minute,
 	}); err != nil {
 		return nil, err
 	}

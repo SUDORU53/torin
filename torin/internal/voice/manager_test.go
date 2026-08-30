@@ -3,6 +3,7 @@ package voice
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"sync"
@@ -106,6 +107,17 @@ func (f *fakeVoiceRepo) DeleteTempChannel(_ context.Context, channelID int64) er
 	delete(f.channels, channelID)
 	return nil
 }
+func (f *fakeVoiceRepo) UpdateOwner(_ context.Context, channelID, ownerID int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	tc, ok := f.channels[channelID]
+	if !ok {
+		return core.ErrNotFound
+	}
+	tc.OwnerID = ownerID
+	f.channels[channelID] = tc
+	return nil
+}
 
 type fakeDiscordVoice struct {
 	mu           sync.Mutex
@@ -116,6 +128,7 @@ type fakeDiscordVoice struct {
 	exists       map[int64]bool
 	listResult   []core.VoiceChannelInfo
 	createErr    error
+	displayNames map[int64]string
 }
 
 func (f *fakeDiscordVoice) CreateVoiceChannel(_ context.Context, _, _ int64, _ string) (int64, error) {
@@ -149,6 +162,21 @@ func (f *fakeDiscordVoice) ChannelMemberCount(_ context.Context, _, channelID in
 }
 func (f *fakeDiscordVoice) ListVoiceChannels(_ context.Context, _ int64) ([]core.VoiceChannelInfo, error) {
 	return f.listResult, nil
+}
+func (f *fakeDiscordVoice) ResolveDisplayName(_ context.Context, _, userID int64) (string, error) {
+	if n, ok := f.displayNames[userID]; ok {
+		return n, nil
+	}
+	return fmt.Sprintf("user-%d", userID), nil
+}
+func (f *fakeDiscordVoice) PostPanel(_ context.Context, _, _, _ int64, _ string) error {
+	return nil
+}
+func (f *fakeDiscordVoice) DeleteChannelAndChat(_ context.Context, _, channelID, _ int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.deleted = append(f.deleted, channelID)
+	return nil
 }
 
 // ---- tests ----
@@ -192,7 +220,7 @@ func TestHandleVoiceStateNoConfigIsNoOp(t *testing.T) {
 	}
 }
 
-func TestCheckEmptyMarksEmptyWhenZeroMembers(t *testing.T) {
+func TestCheckEmptyDeletesChannelWhenZeroMembers(t *testing.T) {
 	repo := newFakeVoiceRepo()
 	_ = repo.CreateTempChannel(context.Background(), storage.TempVoiceChannel{ChannelID: 5, GuildID: 1, OwnerID: 42, Status: storage.VoiceActive})
 	dv := &fakeDiscordVoice{memberCounts: map[int64]int{5: 0}, exists: map[int64]bool{5: true}}
@@ -203,9 +231,11 @@ func TestCheckEmptyMarksEmptyWhenZeroMembers(t *testing.T) {
 	if err := m.HandleVoiceState(context.Background(), evt); err != nil {
 		t.Fatalf("HandleVoiceState() error = %v", err)
 	}
-	tc, _ := repo.GetTempChannel(context.Background(), 5)
-	if tc.Status != storage.VoiceEmpty {
-		t.Fatalf("Status = %v, want empty", tc.Status)
+	if len(dv.deleted) != 1 || dv.deleted[0] != 5 {
+		t.Fatalf("voice channel should be deleted when it becomes empty, deleted=%v", dv.deleted)
+	}
+	if _, err := repo.GetTempChannel(context.Background(), 5); !errors.Is(err, core.ErrNotFound) {
+		t.Fatal("tracking should be deleted when the empty channel is removed")
 	}
 }
 
