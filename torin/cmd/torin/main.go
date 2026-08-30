@@ -27,8 +27,10 @@ import (
 	"github.com/torin/torin/internal/postgres"
 	"github.com/torin/torin/internal/scheduler"
 	"github.com/torin/torin/internal/setup"
+	"github.com/torin/torin/internal/storage"
 	"github.com/torin/torin/internal/valkey"
 	"github.com/torin/torin/internal/voice"
+	"github.com/torin/torin/internal/voicepanel"
 
 	"github.com/torin/torin/migrations"
 )
@@ -98,12 +100,10 @@ func run(args []string) error {
 	// Ban/member-join are marked critical so moderation-relevant bursts
 	// block briefly under saturation instead of being shed immediately.
 	engine := events.New(events.Config{
-		Dedup: vkClient,
-		Critical: map[core.EventType]bool{
-			core.EventGuildBanAdd:    true,
-			core.EventGuildMemberAdd: true,
-		},
+		Dedup:    vkClient,
+		Critical: map[core.EventType]bool{core.EventGuildBanAdd: true, core.EventGuildMemberAdd: true},
 	}, logger)
+	observability.RegisterEventEngine(metrics, engine)
 
 	// Debug-level observability sink for every routable event, independent
 	// of the Rule/Policy/Automation pipeline registered below.
@@ -159,26 +159,11 @@ func run(args []string) error {
 		automation.CaseExecutor{Store: repos.Moderation})
 
 	// Prometheus metrics (plan §29) read existing atomic counters from the
-	// engines on scrape — no separate update loop needed.
+	// engines on scrape — no separate update loop needed. Event Engine
+	// metrics are owned by observability.RegisterEventEngine above; only
+	// the automation counters are registered here (duplicate fqNames with
+	// a different help string panic the registry at startup).
 	metrics.MustRegister(
-		observability.NewCounterFunc("torin_events_published_total", "Total events accepted by the Event Engine", func() float64 {
-			return float64(engine.Snapshot().Published)
-		}),
-		observability.NewCounterFunc("torin_events_processed_total", "Total events fully processed by the Event Engine", func() float64 {
-			return float64(engine.Snapshot().Processed)
-		}),
-		observability.NewCounterFunc("torin_events_shed_total", "Total events shed under backpressure", func() float64 {
-			return float64(engine.Snapshot().Shed)
-		}),
-		observability.NewCounterFunc("torin_events_duplicate_total", "Total duplicate events dropped by the deduper", func() float64 {
-			return float64(engine.Snapshot().Duplicate)
-		}),
-		observability.NewCounterFunc("torin_events_panicked_total", "Total panic recoveries in handlers", func() float64 {
-			return float64(engine.Snapshot().Panicked)
-		}),
-		observability.NewCounterFunc("torin_events_errored_total", "Total handler errors", func() float64 {
-			return float64(engine.Snapshot().Errored)
-		}),
 		observability.NewCounterFunc("torin_automation_dispatched_total", "Total automation dispatches", func() float64 {
 			return float64(autoEngine.Snapshot().Dispatched)
 		}),
@@ -273,6 +258,9 @@ func run(args []string) error {
 		}
 		setupSvc := setup.New(discord.NewGuildActions(session), repos.Settings, repos.Voice, logger)
 		session.RegisterCommand("setup", func(ctx context.Context, ix *discord.Interaction) error {
+			if !session.AuthorizeManageGuild(ix) {
+				return ix.Reply("You need **Manage Guild** permission (or be the server owner) to run /setup.")
+			}
 			res, err := setupSvc.Run(ctx, ix.GuildID(), ix.UserID())
 			if err != nil {
 				if errors.Is(err, setup.ErrNotAuthorized) {
@@ -289,9 +277,40 @@ func run(args []string) error {
 		// reconciliation. GUILD_CREATE fires for every guild on connect,
 		// which is exactly when reconciliation against Discord truth
 		// (plan §26) needs to run.
-		voiceManager := voice.New(repos.Voice, discord.NewVoiceActions(session), logger)
+		voiceActions := discord.NewVoiceActions(session)
+		voicePanel := voicepanel.New(repos.Voice, voiceActions, logger)
+		voiceActions.SetPanelController(voicePanel)
+
+		voiceManager := voice.New(repos.Voice, voiceActions, logger)
+
+		// /random slash command: jump to a random voice channel.
+		if err := session.CreateCommand(ctx, discord.RandomCommandSchema()); err != nil {
+			return fmt.Errorf("register /random command: %w", err)
+		}
+		session.RegisterCommand("random", func(ctx context.Context, ix *discord.Interaction) error {
+			err := voiceManager.RandomVoice(ctx, ix.GuildID(), ix.UserID())
+			if err != nil {
+				if errors.Is(err, core.ErrNotFound) {
+					return ix.Reply("❌ Нет доступных случайных комнат (или все заполнены).")
+				}
+				return ix.Reply("❌ Ошибка при перемещении в случайную комнату.")
+			}
+			return ix.Reply("🎲 Вы перемещены в случайную комнату!")
+		})
+
 		engine.Subscribe(core.EventVoiceStateUpdate, voiceManager.HandleVoiceState)
 		engine.Subscribe(core.EventGuildCreate, func(ctx context.Context, e core.Event) error {
+			// Register the guild so foreign-key-bearing rows (settings,
+			// voice, moderation) never fail on a missing parent, and fill
+			// in its real name (ensureGuild at the write sites also covers
+			// ordering edge cases).
+			p, _ := e.Payload.(core.GuildCreatePayload)
+			if err := repos.Guilds.Ensure(ctx, storage.Guild{
+				ID: e.GuildID, Name: p.Name, MemberCount: int32(p.MemberCount),
+			}); err != nil {
+				logger.Warn("guild onboarding failed",
+					slog.Int64("guild_id", e.GuildID), slog.String("error", err.Error()))
+			}
 			if err := voiceManager.ReconcileGuild(ctx, e.GuildID); err != nil {
 				logger.Warn("voice reconciliation failed",
 					slog.Int64("guild_id", e.GuildID), slog.String("error", err.Error()))
