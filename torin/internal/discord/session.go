@@ -59,6 +59,12 @@ type Session struct {
 
 	mu       sync.RWMutex
 	commands map[string]CommandHandler
+	// components routes message-component (button) presses; modals routes
+	// modal-submit responses. Keys are custom_ids.
+	components        map[string]ComponentHandler
+	componentPrefixes map[string]ComponentHandler
+	modals            map[string]ModalHandler
+	modalPrefixes     map[string]ModalHandler
 
 	ctxMu sync.RWMutex
 	ctx   context.Context
@@ -141,6 +147,39 @@ func (s *Session) Checker() health.Checker {
 		}
 		return health.StatusOK
 	}
+}
+
+// AuthorizeManageGuild reports whether the invoking interaction member is
+// allowed to run guild-management actions. It passes if:
+//   - Discord's interaction-payload permissions already include
+//     Administrator or Manage Guild (authoritative), OR
+//   - any role the member holds (from the interaction payload) carries
+//     Administrator or Manage Guild in the cached guild role table.
+//
+// The role fallback guards against interaction payloads whose resolved
+// Permissions bitmask arrives as 0, which would otherwise false-reject a
+// legitimate admin (the original /setup bug).
+func (s *Session) AuthorizeManageGuild(ix *Interaction) bool {
+	if ix == nil || ix.ic == nil {
+		return false
+	}
+	const manageBits = discordgo.PermissionAdministrator | discordgo.PermissionManageGuild
+	if perms := ix.Permissions(); perms&manageBits != 0 {
+		return true
+	}
+	if ix.ic.Member == nil || ix.ic.GuildID == "" {
+		return false
+	}
+	for _, roleID := range ix.ic.Member.Roles {
+		role, err := s.dg.State.Role(ix.ic.GuildID, roleID)
+		if err != nil {
+			continue
+		}
+		if role.Permissions&manageBits != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // emit forwards a normalized event to the registered handler, recovering
